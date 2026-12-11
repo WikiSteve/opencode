@@ -645,7 +645,7 @@ export const layer = Layer.effect(
         // plugin tools do.
         executeTool: (call: Parameters<Prepared["executeTool"]>[0]) =>
           tools
-            .execute({ ...call, subagent: input.session.parentID !== undefined, definitions: hooked })
+            .execute({ ...call, definitions: hooked })
             .pipe(
             Effect.catchCauseFilter(
               (cause) => {
