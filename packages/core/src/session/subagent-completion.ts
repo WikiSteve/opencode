@@ -7,6 +7,13 @@ import type { SessionBackground } from "./background.js"
 import type { SessionMessage } from "./message.js"
 import type { SessionSchema } from "./schema.js"
 
+// Bind the opt-in to the owner ID because child sessions inherit parent metadata.
+export const NO_WAKE_METADATA_KEY = "opencode.subagentReport.noWakeSessionID"
+
+export function shouldWakeParent(parent: Pick<SessionSchema.Info, "id" | "metadata">) {
+  return parent.metadata?.[NO_WAKE_METADATA_KEY] !== parent.id
+}
+
 export const NO_TEXT = "Subagent completed without a text response."
 
 export type RunningBackgroundItem = SessionBackground.OutstandingItem
@@ -19,6 +26,7 @@ export interface SyntheticSession<E = never> {
     readonly text: string
     readonly description?: string
     readonly metadata?: SessionSchema.Metadata
+    readonly resume?: boolean
   }) => Effect.Effect<unknown, E>
 }
 
@@ -68,6 +76,7 @@ export const deliver = Effect.fnUntraced(function* <E>(
   jobs: Pick<Job.Interface, "completeBackground">,
   input: Pick<Job.Info, "status" | "output" | "error" | "notificationID"> & {
     recovery: Extract<Job.Recovery, { kind: "subagent" }>
+    readonly wakeParent?: boolean
   },
 ) {
   if (input.status === "running") return
@@ -84,6 +93,7 @@ export const deliver = Effect.fnUntraced(function* <E>(
   yield* sessions.synthetic({
     ...(input.notificationID ? { id: input.notificationID } : {}),
     sessionID: recovery.parentSessionID,
+    ...(input.wakeParent === false ? { resume: false } : {}),
     description: recovery.description,
     text: BackgroundResult.render(
       `kind="subagent" sessionID="${recovery.childSessionID}" state="${state}" description="${recovery.description}"`,
@@ -91,5 +101,9 @@ export const deliver = Effect.fnUntraced(function* <E>(
     ),
     metadata: { source: "subagent", childID: recovery.childSessionID, agent: recovery.agent, state: input.status },
   })
-  if (input.notificationID) yield* jobs.completeBackground(input.notificationID, recovery.parentSessionID)
+  if (input.notificationID)
+    yield* jobs.completeBackground(
+      input.notificationID,
+      input.wakeParent === false ? undefined : recovery.parentSessionID,
+    )
 })

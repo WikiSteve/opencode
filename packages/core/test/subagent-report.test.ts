@@ -25,8 +25,9 @@ import { SessionSchema } from "@opencode/core/session/schema"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionRunner } from "@opencode/core/session/runner/index"
 import { SessionProjector } from "@opencode/core/session/projector"
-import { SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
+import { SessionInboxTable, SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
+import { SubagentCompletion } from "@opencode/core/session/subagent-completion"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Cause, Context, DateTime, Deferred, Effect, Exit, Layer, Schema, Scope } from "effect"
 import { eq, sql } from "drizzle-orm"
@@ -75,6 +76,43 @@ describe("SubagentReport settlement", () => {
           delivery: "steer",
         },
       ])
+    }),
+  )
+
+  it.effect("queues a parent-linked child result without waking an explicitly bound parent", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const store = yield* SessionStore.Service
+      const jobs = yield* Job.Service
+      const inbox = yield* SessionInbox.Service
+      const parent = sessionID("ses_external_parent")
+      const child = sessionID("ses_external_child")
+      const metadata = { [SubagentCompletion.NO_WAKE_METADATA_KEY]: parent }
+      yield* seedSessions(database, [parent], { metadata })
+      yield* seedSessions(database, [child], { parent_id: parent, metadata })
+      yield* seedAssistant(database, child, 100, "Linked result")
+      const wakes: SessionID[] = []
+      const report = SubagentReport.make({
+        store,
+        jobs,
+        inbox,
+        draining: Effect.succeed(new Set()),
+        wake: (id) => Effect.sync(() => void wakes.push(id)),
+      })
+      report.started(child, { startedSeq: 0 })
+      const settlement = yield* report.prepare(child, { type: "succeeded" })
+      yield* settlement.commit()
+      yield* settlement.deliver
+      expect((yield* store.get(child))?.parentID).toBe(parent)
+      expect(SubagentCompletion.shouldWakeParent({ id: child, metadata })).toBe(true)
+      expect(wakes).toEqual([])
+      expect(yield* SessionInbox.list(database.db, parent)).toMatchObject([
+        { type: "synthetic", payload: { text: expect.stringContaining("Linked result") } },
+      ])
+      expect(yield* database.db.select().from(SessionInboxTable).all().pipe(Effect.orDie)).toMatchObject([
+        { session_id: parent, wake_on_restart: false },
+      ])
+      expect(yield* jobs.pendingBackground).toEqual([])
     }),
   )
 
