@@ -1202,6 +1202,132 @@ describe("Automation", () => {
     }),
   )
 
+  it.effect("reads every row shape older builds wrote, and skips only rows no build writes", () =>
+    Effect.gen(function* () {
+      yield* setTime("2026-10-26T12:00:00Z")
+      const automations = yield* setup()
+      const { db } = yield* Database.Service
+      const now = yield* Clock.currentTimeMillis
+      const projectID = (yield* creator).projectID
+      const agent = Agent.ID.make("build")
+      const watch = { type: "event" as const, server: "ci", event: "build.changed" }
+      const row = (id: string, values: Partial<typeof AutomationTable.$inferInsert>) => ({
+        id: Automation.ID.make(id),
+        project_id: projectID,
+        session_id: sessionID,
+        directory: enabledDirectory,
+        name: id,
+        trigger: every("1 hour"),
+        tz: "UTC",
+        action: { type: "prompt" as const, prompt: "Run", to: { session: sessionID } },
+        time_created: now,
+        time_updated: now,
+        ...values,
+      })
+      const rows = [
+        // A schedule carried over by the automation migration.
+        row("aut_migrated", { next_due_at: now + 3_600_000, run_count: 3, last_outcome: "fired" }),
+        row("aut_paused_cron", {
+          trigger: { type: "cron", cron: "0 9 * * *" },
+          status: "paused",
+          next_due_at: now + 1,
+        }),
+        row("aut_done_at", {
+          trigger: { type: "at", at: new Date(now - 1).toISOString() },
+          status: "done",
+          last_outcome: "fired",
+        }),
+        // Audit #3, #6, #17, #18: dead data a model without it drops.
+        row("aut_done_with_due", { status: "done", next_due_at: now + 1 }),
+        row("aut_timer_with_position", { next_due_at: now + 1, event_position: { agent, cursor: "x" } }),
+        row("aut_prompt_timeout", { next_due_at: now + 1, timeout: "5 minutes" }),
+        row("aut_paused_retry", { status: "paused", next_due_at: now + 1, retry_at: now + 2 }),
+        // Watches as each build wrote them: no cursor yet, the first build's extra `id`, and audit #8.
+        row("aut_watch_new", { trigger: watch, status: "paused", event_position: { agent } }),
+        row("aut_watch_first_build", {
+          trigger: watch,
+          status: "done",
+          event_position: { agent, cursor: null, id: "evt" } as unknown as { agent: Agent.ID },
+        }),
+        row("aut_watch_with_due", {
+          trigger: watch,
+          status: "paused",
+          next_due_at: now + 1,
+          event_position: { agent },
+        }),
+        // No build writes these.
+        row("aut_corrupt_no_due", {}),
+        row("aut_corrupt_no_agent", { trigger: watch, status: "paused" }),
+        row("aut_corrupt_outcome", {
+          next_due_at: now + 1,
+          last_outcome: "checked" as unknown as Automation.Outcome,
+        }),
+      ]
+      yield* db.insert(AutomationTable).values(rows).run().pipe(Effect.orDie)
+
+      const listed = new Map((yield* automations.list()).map((item) => [item.id as string, item]))
+      expect([...listed.keys()].sort()).toEqual(
+        rows
+          .map((item) => item.id as string)
+          .filter((id) => !id.includes("corrupt"))
+          .sort(),
+      )
+      expect(listed.get("aut_migrated")).toMatchObject({ status: "active", runCount: 3, lastOutcome: "fired" })
+      expect(listed.get("aut_paused_cron")).toMatchObject({ status: "paused" })
+      expect(listed.get("aut_done_at")).toMatchObject({ status: "done", nextDueAt: undefined })
+      expect(listed.get("aut_done_with_due")).toMatchObject({ status: "done", nextDueAt: undefined })
+      expect(listed.get("aut_prompt_timeout")).toMatchObject({ timeout: "5 minutes" })
+      expect(listed.get("aut_watch_new")).toMatchObject({ status: "paused", nextDueAt: undefined })
+      expect(listed.get("aut_watch_first_build")).toMatchObject({ status: "done" })
+      expect(listed.get("aut_watch_with_due")).toMatchObject({ status: "paused", nextDueAt: undefined })
+
+      // The next write normalizes them.
+      yield* automations.resume(Automation.ID.make("aut_paused_retry"))
+      yield* automations.pause(Automation.ID.make("aut_timer_with_position"))
+      const stored = (id: string) =>
+        db
+          .select()
+          .from(AutomationTable)
+          .where(eq(AutomationTable.id, Automation.ID.make(id)))
+          .get()
+          .pipe(Effect.orDie)
+      expect(yield* stored("aut_paused_retry")).toMatchObject({ status: "active", retry_at: null })
+      expect(yield* stored("aut_timer_with_position")).toMatchObject({ status: "paused", event_position: null })
+
+      // A skipped row can still be deleted.
+      for (const id of ["aut_corrupt_no_due", "aut_corrupt_no_agent", "aut_corrupt_outcome"])
+        yield* automations.remove(Automation.ID.make(id))
+      expect(yield* stored("aut_corrupt_no_due")).toBeUndefined()
+    }),
+  )
+
+  it.effect("a run in flight leaves alone a trigger an older build replaced", () =>
+    Effect.gen(function* () {
+      yield* setTime("2026-10-26T12:00:00Z")
+      const automations = yield* setup()
+      const { db } = yield* Database.Service
+      const poll = yield* automations.create({
+        sessionID,
+        name: "poll",
+        trigger: every("10 minutes"),
+        action: prompt("poll"),
+      })
+      yield* TestClock.adjust("10 minutes")
+      const later = Date.parse("2026-10-26T14:00:00Z")
+      // An older build's update writes the new trigger and its first slot.
+      duringWake = db
+        .update(AutomationTable)
+        .set({ trigger: { type: "at", at: new Date(later).toISOString() }, next_due_at: later })
+        .where(eq(AutomationTable.id, poll.id))
+        .run()
+        .pipe(Effect.orDie, Effect.asVoid)
+      yield* automations.tick
+      yield* deliver
+      const updated = yield* automations.get(poll.id)
+      expect(updated).toMatchObject({ status: "active", runCount: 1 })
+      expect(iso(updated.nextDueAt)).toBe("2026-10-26T14:00:00.000Z")
+    }),
+  )
   it.effect("never runs a slot that only comes up after expires, after downtime or on resume", () =>
     Effect.gen(function* () {
       yield* setTime("2026-10-26T12:00:00Z")
