@@ -1488,8 +1488,10 @@ async fn xai_speech_speaks_through_tts_with_voice_language_and_codec() {
                 .voice("rex")
                 .format("wav")
                 .speed(opencode_ai::SpeechSpeed::new(1.2).unwrap())
-                .native_entry("text_normalization", true)
-                .native_entry("future_option", 1),
+                .provider_options(xai::XaiSpeechOptions {
+                    text_normalization: Some(true),
+                    ..Default::default()
+                }),
         )
         .await
         .unwrap();
@@ -1514,7 +1516,6 @@ async fn xai_speech_speaks_through_tts_with_voice_language_and_codec() {
             "output_format": { "codec": "wav", "sample_rate": 24000 },
             "speed": 1.2,
             "text_normalization": true,
-            "future_option": 1,
         })
     );
 }

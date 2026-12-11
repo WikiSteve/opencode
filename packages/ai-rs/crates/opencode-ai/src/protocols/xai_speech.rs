@@ -26,7 +26,7 @@ pub const PATH: &str = "/tts";
 /// xAI's default sample rate, which its PCM and WAV use unless `native.sampleRate` names another.
 const DEFAULT_SAMPLE_RATE: u32 = 24000;
 
-/// Typed provider-native options for xAI Speech; unknown keys pass through unchanged.
+/// Typed provider-native options for xAI Speech.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct XaiSpeechOptions {
     /// Output sample rate in Hz; 24000 when unset.
@@ -44,9 +44,6 @@ pub struct XaiSpeechOptions {
     /// Phrases to speak as written: respellings or IPA.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replace: Option<Map<String, Value>>,
-    /// Any other xAI option, sent as written.
-    #[serde(flatten)]
-    pub extra: Map<String, Value>,
 }
 
 impl XaiSpeechOptions {
@@ -59,12 +56,6 @@ impl XaiSpeechOptions {
     /// Set the MP3 bit rate in bits per second.
     pub fn bit_rate(mut self, rate: u32) -> Self {
         self.bit_rate = Some(rate);
-        self
-    }
-
-    /// Send another xAI option as written.
-    pub fn extra(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
-        self.extra.insert(key.into(), value.into());
         self
     }
 }
@@ -265,7 +256,7 @@ impl SpeechProtocol for XaiSpeechProtocol {
         if !native.is_empty() {
             deep_merge_json(&mut body, native);
         }
-        if let Some(overlay) = &request.http.body {
+        if let Some(overlay) = request.http.body_object()? {
             deep_merge_json(&mut body, overlay.clone());
         }
         Ok(MediaBody::json(body))
