@@ -125,6 +125,7 @@ it.live("streams speech audio with its format's media type", () =>
           text: () => Effect.die("unused"),
           image: () => Effect.die("unused"),
           decisions: () => Effect.die("unused"),
+          transcription: () => Effect.die("unused"),
           speech: (input) =>
             Effect.sync(() => {
               requests.push(input)
