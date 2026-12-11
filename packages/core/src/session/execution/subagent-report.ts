@@ -89,8 +89,9 @@ export const make = (deps: Deps) => {
 
   const deliverReport = Effect.fnUntraced(function* (report: Job.SubagentOutboxReport) {
     const parentID = report.recovery.parentSessionID
+    const target = yield* deps.store.get(parentID)
     if (
-      !(yield* deps.store.get(parentID)) ||
+      !target ||
       CodeModeAgents.isStopping(report.recovery.childSessionID) ||
       (yield* hasInactiveWorkerAncestor(parentID))
     ) {
@@ -115,7 +116,7 @@ export const make = (deps: Deps) => {
           }),
       },
       deps.jobs,
-      report,
+      { ...report, wakeParent: SubagentCompletion.shouldWakeParent(target) },
     ).pipe(
       Effect.as(true),
       // Retain the outbox row: the conflict proves the notification ID is already
@@ -144,7 +145,13 @@ export const make = (deps: Deps) => {
     )
     if (!delivered) return
     const parent = yield* deps.store.get(parentID)
-    if (parent && !parent.revert && !(yield* hasInactiveWorkerAncestor(parentID))) yield* deps.wake(parentID)
+    if (
+      parent &&
+      !parent.revert &&
+      SubagentCompletion.shouldWakeParent(parent) &&
+      !(yield* hasInactiveWorkerAncestor(parentID))
+    )
+      yield* deps.wake(parentID)
   })
 
   const prepare = Effect.fnUntraced(function* (

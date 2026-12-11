@@ -28,6 +28,7 @@ import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SessionTable } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
 import { SubagentJob } from "@opencode/core/session/subagent-job"
+import { SubagentCompletion } from "@opencode/core/session/subagent-completion"
 import { RipgrepBinary } from "@opencode/core/ripgrep/binary"
 import { Shell } from "@opencode/core/shell"
 import { ShellTool } from "@opencode/core/tool/plugin/shell"
@@ -816,78 +817,175 @@ describe("subagent idle reports end to end", () => {
     30_000,
   )
 
-  e2e.live(
-    "resumes a background child killed mid-turn and reports exactly once",
-    () =>
+  for (const replay of [false, true]) {
+    e2e.live(`keeps the bound parent quiet across ${replay ? "outbox replay" : "acknowledgment restart"}`, () =>
       Effect.gen(function* () {
-        const base = yield* setup()
-        const database = path.join(base.dir.path, "restart.sqlite")
-        const firstScope = yield* Scope.make()
-        yield* Effect.addFinalizer(() => Scope.close(firstScope, Exit.void))
-        const first = yield* boot(firstScope, {
-          database,
-          global: base.global,
-          llm: base.llmContext,
+        const dir = yield* tmpdirScoped()
+        const database = path.join(dir.path, "quiet-ack.sqlite")
+        const crashed = yield* Deferred.make<void>()
+        const h = yield* harness({ snapshotOnAck: database, inbox: replay ? crashInbox(crashed) : undefined })
+        yield* h.sessions.setMetadata({
+          sessionID: h.parent.id,
+          metadata: { [SubagentCompletion.NO_WAKE_METADATA_KEY]: h.parent.id },
         })
-        yield* prepareLocation(first, base.location)
-        const registry = yield* Tool.Service.pipe(Effect.provide(first.locations.get(base.location)))
-        const parent = yield* first.sessions.create({
-          location: base.location,
-          model: Model.Ref.make({ id: Model.ID.make("parent"), providerID: Provider.ID.make("test") }),
-        })
-        yield* base.llm.serve(
-          script({
-            reviewer: [TestLLM.text("interrupted answer", "turn-1"), TestLLM.text("recovered answer", "turn-2")],
-            build: [TestLLM.text("parent ack", "parent-1")],
-          }),
-        )
-        const gate = yield* base.llm.gate()
-        const launched = yield* executeTool(registry, {
-          sessionID: parent.id,
-          ...toolIdentity,
-          call: {
-            type: "tool-call",
-            id: "call-launch",
-            name: SubagentTool.name,
-            input: { agent: "reviewer", description: "restart review", prompt: "review this" },
+        yield* h.llm.serve(script({ reviewer: [TestLLM.text("quiet child result", "child-1")] }))
+        const launched = yield* h.call("quiet-launch")
+        const child = outputSessionID(launched.metadata)
+        yield* h.execution.awaitIdle(child)
+        if (replay) {
+          yield* Deferred.await(crashed)
+          yield* h.restart.resumeSuspendedSessions
+        }
+        expect((yield* h.sessions.get(child)).parentID).toBe(h.parent.id)
+
+        const next = yield* boot(yield* Effect.scope, { database, global: h.global, llm: h.llmContext })
+        yield* prepareLocation(next, h.location)
+        expect((yield* next.sessions.get(child)).parentID).toBe(h.parent.id)
+        const pending = yield* next.sessions.inbox(h.parent.id)
+        expect(pending).toMatchObject([
+          {
+            type: "synthetic",
+            payload: { text: expect.stringContaining("quiet child result"), metadata: { childID: child } },
           },
-        })
-        const childID = outputSessionID(launched.metadata)
-        yield* gate.started
-        expect(yield* first.jobs.pendingBackground).toMatchObject([{ id: childID, status: "running" }])
-        expect((yield* claims(first))[childID]).toBe(true)
-
-        // Crash the first process mid-turn: the claim and running outbox row survive.
-        yield* Scope.close(firstScope, Exit.void)
-        yield* gate.release
-
-        const secondScope = yield* Scope.make()
-        yield* Effect.addFinalizer(() => Scope.close(secondScope, Exit.void))
-        const second = yield* boot(secondScope, {
-          database,
-          global: base.global,
-          llm: base.llmContext,
-        })
-        yield* prepareLocation(second, base.location)
-        expect((yield* claims(second))[childID]).toBe(true)
-        expect(yield* second.jobs.pendingBackground).toMatchObject([{ id: childID, status: "running" }])
-        expect((yield* second.sessions.get(childID)).parentID).toBe(parent.id)
-        yield* second.restart.resumeSuspendedSessions
-
-        yield* waitForReports(second, parent.id, 1)
-        const reports = yield* deliveredReports(second, parent.id)
-        expect(reports).toHaveLength(1)
-        expect(reports[0]!.text).toContain("recovered answer")
-        expect(reports[0]!.text).not.toContain("interrupted answer")
-        expect(yield* second.jobs.pendingBackground).toEqual([])
-        expect((yield* claims(second))[childID]).toBe(false)
-        const reviewerRequests = (yield* base.llm.requests()).filter((request) => request.model.id === "reviewer")
-        expect(reviewerRequests).toHaveLength(2)
-
-        yield* second.restart.resumeSuspendedSessions
-        expect(yield* deliveredReports(second, parent.id)).toHaveLength(1)
+        ])
+        yield* next.restart.resumeSuspendedSessions
+        yield* next.restart.resumeSuspendedSessions
+        expect((yield* next.sessions.inbox(h.parent.id)).map((item) => item.id)).toEqual([pending[0]!.id])
+        expect(yield* next.sessions.context(h.parent.id)).toEqual([])
+        expect(yield* next.jobs.pendingBackground).toEqual([])
+        expect((yield* h.llm.requests()).map((request) => String(request.model.id))).toEqual(["reviewer"])
       }),
-    30_000,
+    )
+  }
+
+  for (const quiet of [false, true]) {
+    e2e.live(
+      quiet
+        ? "resumes a background child killed mid-turn and queues one report without waking its bound parent"
+        : "resumes a background child killed mid-turn and reports exactly once",
+      () =>
+        Effect.gen(function* () {
+          const base = yield* setup()
+          const database = path.join(base.dir.path, "restart.sqlite")
+          const firstScope = yield* Scope.make()
+          yield* Effect.addFinalizer(() => Scope.close(firstScope, Exit.void))
+          const first = yield* boot(firstScope, {
+            database,
+            global: base.global,
+            llm: base.llmContext,
+          })
+          yield* prepareLocation(first, base.location)
+          const registry = yield* Tool.Service.pipe(Effect.provide(first.locations.get(base.location)))
+          const parent = yield* first.sessions.create({
+            location: base.location,
+            model: Model.Ref.make({ id: Model.ID.make("parent"), providerID: Provider.ID.make("test") }),
+          })
+          if (quiet) {
+            yield* first.sessions.setMetadata({
+              sessionID: parent.id,
+              metadata: { [SubagentCompletion.NO_WAKE_METADATA_KEY]: parent.id },
+            })
+          }
+          yield* base.llm.serve(
+            script({
+              reviewer: [TestLLM.text("interrupted answer", "turn-1"), TestLLM.text("recovered answer", "turn-2")],
+              build: [TestLLM.text("parent ack", "parent-1")],
+            }),
+          )
+          const gate = yield* base.llm.gate()
+          const launched = yield* executeTool(registry, {
+            sessionID: parent.id,
+            ...toolIdentity,
+            call: {
+              type: "tool-call",
+              id: "call-launch",
+              name: SubagentTool.name,
+              input: { agent: "reviewer", description: "restart review", prompt: "review this" },
+            },
+          })
+          const childID = outputSessionID(launched.metadata)
+          yield* gate.started
+          expect(yield* first.jobs.pendingBackground).toMatchObject([{ id: childID, status: "running" }])
+          expect((yield* claims(first))[childID]).toBe(true)
+
+          // Crash the first process mid-turn: the claim and running outbox row survive.
+          yield* Scope.close(firstScope, Exit.void)
+          yield* gate.release
+
+          const secondScope = yield* Scope.make()
+          yield* Effect.addFinalizer(() => Scope.close(secondScope, Exit.void))
+          const second = yield* boot(secondScope, {
+            database,
+            global: base.global,
+            llm: base.llmContext,
+          })
+          yield* prepareLocation(second, base.location)
+          expect((yield* claims(second))[childID]).toBe(true)
+          expect(yield* second.jobs.pendingBackground).toMatchObject([{ id: childID, status: "running" }])
+          expect((yield* second.sessions.get(childID)).parentID).toBe(parent.id)
+          yield* second.restart.resumeSuspendedSessions
+
+          if (quiet) {
+            yield* second.execution.awaitIdle(childID)
+            yield* second.jobs.wait({ id: childID })
+            const pending = yield* second.sessions.inbox(parent.id)
+            expect(pending).toMatchObject([
+              { type: "synthetic", payload: { text: expect.stringContaining("recovered answer") } },
+            ])
+            expect(pending[0]).not.toMatchObject({ payload: { text: expect.stringContaining("interrupted answer") } })
+            expect(yield* second.sessions.context(parent.id)).toEqual([])
+            expect((yield* base.llm.requests()).some((request) => request.model.id !== "reviewer")).toBe(false)
+          } else {
+            yield* waitForReports(second, parent.id, 1)
+            const reports = yield* deliveredReports(second, parent.id)
+            expect(reports).toHaveLength(1)
+            expect(reports[0]!.text).toContain("recovered answer")
+            expect(reports[0]!.text).not.toContain("interrupted answer")
+          }
+          expect(yield* second.jobs.pendingBackground).toEqual([])
+          expect((yield* claims(second))[childID]).toBe(false)
+          const reviewerRequests = (yield* base.llm.requests()).filter((request) => request.model.id === "reviewer")
+          expect(reviewerRequests).toHaveLength(2)
+
+          yield* second.restart.resumeSuspendedSessions
+          if (quiet) {
+            expect(yield* second.sessions.inbox(parent.id)).toHaveLength(1)
+            expect(yield* second.sessions.context(parent.id)).toEqual([])
+          } else {
+            expect(yield* deliveredReports(second, parent.id)).toHaveLength(1)
+          }
+        }),
+      30_000,
+    )
+  }
+
+  e2e.live("cancels a linked child without waking its bound parent", () =>
+    Effect.gen(function* () {
+      const h = yield* harness()
+      yield* h.sessions.setMetadata({
+        sessionID: h.parent.id,
+        metadata: { [SubagentCompletion.NO_WAKE_METADATA_KEY]: h.parent.id },
+      })
+      yield* h.llm.serve(script({ reviewer: [TestLLM.text("never delivered", "child-1")] }))
+      const gate = yield* h.llm.gate()
+      const launched = yield* h.call("quiet-cancel")
+      const childID = outputSessionID(launched.metadata)
+      yield* gate.started
+      expect((yield* h.sessions.get(childID)).parentID).toBe(h.parent.id)
+      expect((yield* claims(h))[childID]).toBe(true)
+
+      yield* h.jobs.cancel(childID)
+      yield* gate.release
+      yield* h.execution.awaitIdle(childID)
+      expect((yield* h.sessions.get(childID)).parentID).toBe(h.parent.id)
+      expect((yield* claims(h))[childID]).toBe(false)
+      expect(yield* h.sessions.inbox(h.parent.id)).toMatchObject([
+        { type: "synthetic", payload: { metadata: { source: "subagent", childID, state: "cancelled" } } },
+      ])
+      expect(yield* h.sessions.context(h.parent.id)).toEqual([])
+      expect(yield* h.jobs.pendingBackground).toEqual([])
+      expect((yield* h.llm.requests()).map((request) => String(request.model.id))).toEqual(["reviewer"])
+    }),
   )
 
   e2e.live(

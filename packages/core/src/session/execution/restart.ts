@@ -941,10 +941,12 @@ export const layer = (options?: Options) =>
         recovery: Extract<Job.Recovery, { kind: "subagent" }>,
         result: Pick<Job.Background, "status" | "output" | "error">,
       ) {
+        const parent = yield* store.get(recovery.parentSessionID)
         yield* SubagentCompletion.deliver(notices, jobs, {
           ...result,
           recovery,
           notificationID,
+          wakeParent: parent ? SubagentCompletion.shouldWakeParent(parent) : undefined,
         }).pipe(
           // A deleted parent owes nothing to the report; clear its row.
           Effect.catchTag("Session.NotFoundError", () => jobs.completeBackground(notificationID)),
