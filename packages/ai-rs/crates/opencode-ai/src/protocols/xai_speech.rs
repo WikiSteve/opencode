@@ -21,6 +21,7 @@ use crate::protocols::speech_common::{
 use crate::schema::options::{NativeOptions, deep_merge_json};
 use crate::transport::ExecutedResponse;
 
+/// xAI's text-to-speech path under its API base URL.
 pub const PATH: &str = "/tts";
 /// xAI's default sample rate, which its PCM and WAV use unless `native.sampleRate` names another.
 const DEFAULT_SAMPLE_RATE: u32 = 24000;
@@ -28,33 +29,40 @@ const DEFAULT_SAMPLE_RATE: u32 = 24000;
 /// Typed provider-native options for xAI Speech; unknown keys pass through unchanged.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct XaiSpeechOptions {
+    /// Output sample rate in Hz; 24000 when unset.
     #[serde(rename = "sampleRate", skip_serializing_if = "Option::is_none")]
     pub sample_rate: Option<u32>,
     /// MP3 only.
     #[serde(rename = "bitRate", skip_serializing_if = "Option::is_none")]
     pub bit_rate: Option<u32>,
+    /// Speak written forms (numbers, abbreviations) as words.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_normalization: Option<bool>,
+    /// Smaller first chunks for lower time to first audio: 0, 1 or 2.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub optimize_streaming_latency: Option<u8>,
     /// Phrases to speak as written: respellings or IPA.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replace: Option<Map<String, Value>>,
+    /// Any other xAI option, sent as written.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
 
 impl XaiSpeechOptions {
+    /// Set the output sample rate in Hz.
     pub fn sample_rate(mut self, rate: u32) -> Self {
         self.sample_rate = Some(rate);
         self
     }
 
+    /// Set the MP3 bit rate in bits per second.
     pub fn bit_rate(mut self, rate: u32) -> Self {
         self.bit_rate = Some(rate);
         self
     }
 
+    /// Send another xAI option as written.
     pub fn extra(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
         self.extra.insert(key.into(), value.into());
         self
@@ -70,6 +78,7 @@ impl From<XaiSpeechOptions> for NativeOptions {
     }
 }
 
+/// The xAI Speech protocol.
 #[derive(Debug, Default)]
 pub struct XaiSpeechProtocol;
 
