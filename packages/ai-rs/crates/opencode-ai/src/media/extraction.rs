@@ -388,10 +388,11 @@ pub(crate) async fn execute_extraction(
     for (k, v) in request.model.headers() {
         http_request.set_header(k.clone(), v.clone());
     }
-    if let Some((auth_header, auth_value)) = request
+    for (auth_header, auth_value) in request
         .model
         .auth()
-        .resolve(request.model.provider(), request.api_key.as_ref())?
+        .resolve_async(request.model.provider(), request.api_key.as_ref())
+        .await?
     {
         http_request.set_header(auth_header, auth_value);
     }
@@ -399,6 +400,10 @@ pub(crate) async fn execute_extraction(
         http_request.set_header(k.clone(), v.clone());
     }
     http_request.body = Some(Bytes::from(bytes));
+    request
+        .model
+        .auth()
+        .apply_custom(&mut http_request, request.api_key.as_ref())?;
 
     let timeouts = merged_http.timeout.unwrap_or_default();
     let executed = executor
